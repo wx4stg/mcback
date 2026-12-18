@@ -1,5 +1,7 @@
 # mcback
 
+[![tests](https://github.com/wx4stg/mcback/actions/workflows/tests.yml/badge.svg)](https://github.com/wx4stg/mcback/actions/workflows/tests.yml)
+
 Automatic backups of a hosted Minecraft server (such as GGservers) over SFTP, with rotating `.tar.gz` archives.
 
 Each backup run:
@@ -376,6 +378,8 @@ Add `-v` to any command for more detail. The full history is in `backups/mcback.
 ```sh
 micromamba run -n mcback pytest -q
 ```
+
+GitHub Actions runs the suite on Ubuntu and macOS for every push to `main` and every pull request (`.github/workflows/tests.yml`). The environment is built from `environment.yml`, so CI checks the same packages you install locally. You can also start a run by hand from the repository's Actions tab.
 
 The suite simulates 75 days of hourly backups, including a daylight-saving change, to check the retention policy. It also runs full backups against a local SFTP server and a fake RCON server, covering:
 - changed, deleted and new files
