@@ -8,7 +8,7 @@ Each backup run:
 
 1. If RCON is configured, it flushes the world to disk and pauses autosaving.
 2. It syncs the server's files into a local mirror over SFTP, downloading only the files that changed.
-3. It packs the mirror into a timestamped archive.
+3. It packs the mirror into a timestamped archive, unless nothing has changed since the last archive.
 4. It deletes archives the [retention policy](#retention-policy) no longer needs.
 
 ## Contents
@@ -90,9 +90,17 @@ Tests the configuration without backing anything up:
 
 The first time you connect to a server, `check` shows its host key fingerprint and asks whether to trust it (see [Security](#security)). Run `check` in a terminal before any unattended backups.
 
-### `backup`
+### `backup [--force]`
 
 Runs one backup, then applies the retention policy. Use this from cron, or to take a backup on demand.
+
+| Option | Description |
+|---|---|
+| `--force` | Write an archive even if nothing changed. |
+
+**If nothing changed, no archive is written.** When the sync downloads and deletes nothing, and the mirror is exactly what the last archive contains, the run logs `no changes since mcback-....tar.gz: skipping the archive` and stops after pruning. That archive already holds the current state, so a copy would only use disk space. The check compares the list of files with their sizes and modification times against a record saved with the last archive (`backups/.last-archive.json`). So if a run downloads changes but fails before archiving, the next run still archives them, even though it has nothing new to download. Daemon runs skip the same way.
+
+A running Minecraft server rewrites some files at every autosave (such as `level.dat`, and region files where chunks are loaded), so runs are skipped mostly while the server is stopped or paused with no players online. Recent versions pause an empty server after 60 seconds (`pause-when-empty-seconds` in `server.properties`).
 
 It reports progress through three stages:
 
@@ -296,7 +304,7 @@ A sleeping Mac doesn't run backups. When it wakes, the backup that came due runs
 
 #### macOS protected folders
 
-macOS doesn't let background services read **Desktop**, **Documents**, **Downloads** or **iCloud Drive** unless you allow it. If the project, `.env` or `MCBACK_BACKUP_DIR` is in one of them, the agent fails with `Operation not permitted`. Either:
+macOS doesn't let background services read **Desktop**, **Documents**, **Downloads** or **iCloud Drive** unless you allow it. If the project, `.env` or `MCBACK_BACKUP_DIR` is in one of them, the agent can't read them. Depending on the folder and macOS version it either fails with `Operation not permitted`, or hangs silently while macOS waits for someone to answer an "allow access" prompt on the Mac's screen: `launchctl print` shows the job as running, but its log stays empty and no backups appear. Clicking **Allow** unblocks it, but the permission is tied to that exact Python binary, so it can come back after the environment is rebuilt. More durable fixes:
 
 - move the project somewhere like `~/mcback` (and run `install-service` again), or
 - in System Settings > Privacy & Security > Full Disk Access, add the Python that `install-service` names, e.g. `~/micromamba/envs/mcback/bin/python3.13`. Press `Cmd+Shift+G` in the file picker to type the path.
@@ -344,6 +352,7 @@ micromamba run -n mcback python mcback.py daemon
 | `backups/mcback-YYYYMMDDTHHMMSSZ.tar.gz` | Backup archives. The timestamp in the name is in UTC; `list` shows local time. |
 | `backups/.mirror/` | Uncompressed copy of the server from the last run, used to download only what changed. Safe to delete; the next run downloads everything again. |
 | `backups/.mirror-manifest.json` | Size and modification time of each mirrored file, used to detect changes. Saved every 30 seconds during a download. Mirrored files also keep the server's modification times, so even if this file is lost, files already downloaded aren't fetched again. |
+| `backups/.last-archive.json` | Name of the last archive written and a fingerprint of the mirror at that time, used to skip runs when nothing changed. Safe to delete; the next run just writes an archive. |
 | `backups/mcback.log` | Log file. Rotates at 2 MB and keeps 3 old copies. |
 | `backups/.lock` | Stops runs from overlapping. |
 | `*.mcback-part` | Unfinished downloads and archives. They're cleaned up automatically. |
@@ -390,7 +399,8 @@ Excluded paths (such as `logs/`) aren't in the archives, so restoring leaves tho
 | `skipping <file>: ...` | A file disappeared or couldn't be read during the copy (usually a temporary file). It's left out and the backup continues. |
 | `another mcback run is already in progress` | A previous run is still going. If none is, a stale lock can't block you; this message only appears while a real run holds the lock. |
 | `could not re-enable saves` | Run `save-on` in the server console. Until you do, the server won't save the world. |
-| `Operation not permitted` (macOS, in `~/Library/Logs/mcback.log`) | The agent can't read a protected folder. See [macOS protected folders](#macos-protected-folders). |
+| `Operation not permitted` (macOS, in `~/Library/Logs/mcback.log`), or the agent is running but its log stays empty | The agent can't read a protected folder. See [macOS protected folders](#macos-protected-folders). |
+| `no changes since ...: skipping the archive` | Normal: the server's files are identical to the last archive. Use `backup --force` to make one anyway. |
 
 Add `-v` to any command for more detail. The full history is in `backups/mcback.log`.
 

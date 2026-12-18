@@ -62,6 +62,7 @@ STAMP_FMT = "%Y%m%dT%H%M%SZ"
 ARCHIVE_RE = re.compile(rf"^{ARCHIVE_PREFIX}(\d{{8}}T\d{{6}}Z){re.escape(ARCHIVE_SUFFIX)}$")
 MIRROR_NAME = ".mirror"
 MANIFEST_NAME = ".mirror-manifest.json"
+LAST_ARCHIVE_NAME = ".last-archive.json"
 PART_SUFFIX = ".mcback-part"
 LAUNCHD_LABEL = "local.mcback"
 DAEMON_TICK = 30  # seconds between wall-clock checks while the daemon waits
@@ -127,6 +128,10 @@ class Config:
     @property
     def manifest_path(self) -> Path:
         return self.backup_dir / MANIFEST_NAME
+
+    @property
+    def last_archive_path(self) -> Path:
+        return self.backup_dir / LAST_ARCHIVE_NAME
 
 
 def check_secret_permissions(path: Path) -> None:
@@ -874,7 +879,31 @@ def _human(n: float) -> str:
     return f"{n:.1f} TiB"
 
 
-def run_backup(cfg: Config) -> Path:
+def _mirror_fingerprint(cfg: Config) -> str:
+    """Hash of the manifest (sorted size and mtime of every mirrored file)."""
+    return hashlib.sha256(cfg.manifest_path.read_bytes()).hexdigest()
+
+
+def _archive_matching(cfg: Config, fingerprint: str) -> Path | None:
+    """The last archive written, if the mirror hasn't changed since and it still exists."""
+    try:
+        last = json.loads(cfg.last_archive_path.read_text())
+        archive = cfg.backup_dir / last["archive"]
+        if last["fingerprint"] == fingerprint and archive.is_file():
+            return archive
+    except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
+        pass
+    return None
+
+
+def _record_archive(cfg: Config, archive: Path, fingerprint: str) -> None:
+    tmp = cfg.last_archive_path.with_name(cfg.last_archive_path.name + ".tmp")
+    tmp.write_text(json.dumps({"archive": archive.name, "fingerprint": fingerprint}))
+    os.replace(tmp, cfg.last_archive_path)
+
+
+def run_backup(cfg: Config, force: bool = False) -> Path | None:
+    """Sync and archive. Returns the new archive, or None if nothing changed."""
     with run_lock(cfg.backup_dir):
         for stale in cfg.backup_dir.glob(f"*{PART_SUFFIX}"):
             stale.unlink()
@@ -888,15 +917,25 @@ def run_backup(cfg: Config) -> Path:
             stats["files"], stats["downloaded"], _human(stats["bytes"]),
             stats["deleted"], stats["skipped"],
         )
-        archive = make_archive(cfg, stamp)
-        log.info("wrote %s (%s)", archive.name, _human(archive.stat().st_size))
+        # Skip only if this run changed nothing AND the mirror is exactly what the last
+        # archive holds: a run that downloaded changes but died before archiving must
+        # not leave those changes out of every later archive.
+        fingerprint = _mirror_fingerprint(cfg)
+        previous = _archive_matching(cfg, fingerprint)
+        if previous and not force and not stats["downloaded"] and not stats["deleted"]:
+            log.info("no changes since %s: skipping the archive", previous.name)
+            archive = None
+        else:
+            archive = make_archive(cfg, stamp)
+            _record_archive(cfg, archive, fingerprint)
+            log.info("wrote %s (%s)", archive.name, _human(archive.stat().st_size))
         prune(cfg, datetime.now(timezone.utc))
         log.info("backup finished in %.0fs", time.monotonic() - started)
         return archive
 
 
 def cmd_backup(cfg: Config, args) -> None:
-    run_backup(cfg)
+    run_backup(cfg, force=args.force)
 
 
 def cmd_prune(cfg: Config, args) -> None:
@@ -1188,7 +1227,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("setup", help="interactively create/update the .env file")
     sub.add_parser("check", help="test the SFTP (and RCON) connection; trust the host key")
-    sub.add_parser("backup", help="run one backup now, then prune")
+    p = sub.add_parser("backup", help="run one backup now, then prune")
+    p.add_argument("--force", action="store_true", help="write an archive even if nothing changed")
     p = sub.add_parser("prune", help="apply the retention policy")
     p.add_argument("--dry-run", action="store_true", help="only show what would be deleted")
     sub.add_parser("list", help="list backups and why each is kept")

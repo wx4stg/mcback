@@ -291,6 +291,54 @@ def test_backup_end_to_end(server, caplog):
     assert mcback.main(["--env", str(env), "list"]) == 0
 
 
+def test_unchanged_server_skips_archive(server, monkeypatch, caplog):
+    root, env, rcon = server
+    caplog.set_level(logging.INFO)
+    backups = env.parent / "backups"
+    archives = lambda: sorted(backups.glob("mcback-*.tar.gz"))
+
+    assert mcback.main(["--env", str(env), "backup"]) == 0
+    (first,) = archives()
+
+    # Nothing changed on the server: no new archive.
+    caplog.clear()
+    time.sleep(1.1)
+    assert mcback.main(["--env", str(env), "backup"]) == 0
+    assert f"no changes since {first.name}: skipping the archive" in caplog.text
+    assert archives() == [first]
+    assert rcon.commands[-1] == "save-on"  # saves still resumed
+
+    # --force archives anyway.
+    caplog.clear()
+    assert mcback.main(["--env", str(env), "backup", "--force"]) == 0
+    assert "skipping the archive" not in caplog.text
+    assert archives()[-1] != first  # a new one (retention may drop `first`: same hour)
+
+    # A change is downloaded but archiving fails: the next run finds nothing new to
+    # download, yet must still archive, or that change would never be backed up.
+    time.sleep(1.1)
+    (root / "server.properties").write_text("motd=lost?\n")
+
+    def broken(cfg, stamp):
+        raise mcback.BackupError("disk full")
+
+    real = mcback.make_archive
+    monkeypatch.setattr(mcback, "make_archive", broken)
+    assert mcback.main(["--env", str(env), "backup"]) == 1
+    monkeypatch.setattr(mcback, "make_archive", real)
+    caplog.clear()
+    assert mcback.main(["--env", str(env), "backup"]) == 0
+    assert "0 downloaded" in caplog.text and "skipping the archive" not in caplog.text
+    assert archive_members(archives()[-1])["server/server.properties"] == b"motd=lost?\n"
+
+    # A deleted file counts as a change too.
+    caplog.clear()
+    time.sleep(1.1)
+    (root / "world" / "level.dat").unlink()
+    assert mcback.main(["--env", str(env), "backup"]) == 0
+    assert "1 deleted" in caplog.text and "skipping the archive" not in caplog.text
+
+
 def test_unknown_host_key_refused_then_trusted(server, monkeypatch, caplog):
     _, env, _ = server
     known = env.parent / "known_hosts"
