@@ -50,6 +50,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import paramiko
 from dotenv import dotenv_values
+from alive_progress import alive_bar
 
 log = logging.getLogger("mcback")
 
@@ -450,19 +451,122 @@ class Remote:
 
     # -- download
 
-    def download(self, remote_path: str, local_path: Path) -> None:
-        self._retry(f"downloading {remote_path}", self._download, remote_path, local_path)
+    def download(
+        self, remote_path: str, local_path: Path, callback=None, mtime: int | None = None
+    ) -> None:
+        self._retry(
+            f"downloading {remote_path}", self._download, remote_path, local_path, callback, mtime
+        )
 
-    def _download(self, remote_path: str, local_path: Path) -> None:
+    def _download(self, remote_path: str, local_path: Path, callback, mtime) -> None:
         assert self.sftp is not None
         local_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = local_path.with_name(local_path.name + PART_SUFFIX)
         try:
             with open(tmp, "wb") as f:
-                self.sftp.getfo(remote_path, f)  # pipelined (prefetching) transfer
+                # pipelined (prefetching) transfer; callback(bytes_so_far, total)
+                self.sftp.getfo(remote_path, f, callback=callback)
+            if mtime is not None:
+                # Keep the server's timestamp: lets an interrupted run recognise files it
+                # already has, and restores keep the original times.
+                os.utime(tmp, (mtime, mtime))
             os.replace(tmp, local_path)
         finally:
             tmp.unlink(missing_ok=True)
+
+
+# --------------------------------------------------------------------------- progress
+
+
+def _human_duration(seconds: float) -> str:
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m{seconds % 60:02d}s"
+    return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m"
+
+
+class Progress:
+    """An alive-progress bar on a terminal; a log line every LOG_EVERY seconds otherwise.
+
+    Without a terminal (daemon, launchd/systemd, piped or captured output) an animated
+    bar would just fill the log with control codes, so it reports in plain lines.
+    """
+
+    LOG_EVERY = 30
+
+    def __init__(self, desc: str, total: float | None, unit: str = "B"):
+        self.desc, self.total, self.unit = desc, total or None, unit
+        self.n = 0  # handled so far, including skipped
+        self.transferred = 0  # actually processed: drives the speed and time estimate
+        self.tty = sys.stderr.isatty()
+        self.started = self.last_log = time.monotonic()
+        self._cm = self._bar = None
+
+    def __enter__(self) -> "Progress":
+        if self.tty:
+            opts = dict(
+                title=self.desc,
+                file=sys.stderr,
+                enrich_print=False,  # else "on 123:" prefixes end up in mcback.log
+            )
+            if self.unit == "B":
+                opts.update(unit="B", scale="IEC", precision=1)
+            else:
+                opts.update(unit=f" {self.unit}")
+            self._cm = alive_bar(self.total, **opts)
+            self._bar = self._cm.__enter__()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._cm is not None:
+            self._cm.__exit__(*exc)
+
+    def update(self, amount: float) -> None:
+        self.n += amount
+        self.transferred += amount
+        if self._bar is not None:
+            self._bar(amount)
+        self._maybe_log()
+
+    def skip(self, amount: float) -> None:
+        """Count work as done without it affecting speed (e.g. a file that vanished)."""
+        if amount <= 0:
+            return
+        self.n += amount
+        if self._bar is not None:
+            self._bar(amount, skipped=True) if self.total else self._bar(amount)
+
+    def note(self, text: str) -> None:
+        if self._bar is not None:
+            self._bar.text = text
+
+    def _fmt(self, n: float) -> str:
+        return _human(n) if self.unit == "B" else f"{int(n)} {self.unit}"
+
+    def _maybe_log(self) -> None:
+        if self.tty:
+            return
+        now = time.monotonic()
+        if now - self.last_log < self.LOG_EVERY:
+            return
+        self.last_log = now
+        if not self.total:
+            log.info("%s: %s so far", self.desc, self._fmt(self.n))
+            return
+        elapsed = now - self.started
+        rate = self.transferred / elapsed if elapsed else 0
+        eta = (self.total - self.n) / rate if rate else 0
+        log.info(
+            "%s: %s / %s (%.0f%%), %s/s, about %s left",
+            self.desc, self._fmt(self.n), self._fmt(self.total),
+            100 * self.n / self.total, _human(rate), _human_duration(eta),
+        )
+
+
+def _short(rel: str, width: int = 40) -> str:
+    return rel if len(rel) <= width else "…" + rel[-(width - 1):]
 
 
 # --------------------------------------------------------------------------- sync
@@ -481,6 +585,24 @@ def _save_manifest(path: Path, manifest: dict) -> None:
     os.replace(tmp, path)
 
 
+def _unchanged(local: Path, entry: Entry, manifest_key) -> bool:
+    """True if the mirror already holds this version of the file."""
+    if not entry.mtime:
+        return False  # server gave no timestamp: can't tell, so download
+    try:
+        st = local.stat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_size != entry.size:
+        return False
+    # The manifest records what was downloaded; the local mtime (set from the server's)
+    # also covers files fetched after the last manifest save of an interrupted run.
+    return manifest_key == [entry.size, entry.mtime] or str(int(st.st_mtime)) == entry.mtime
+
+
+MANIFEST_SAVE_EVERY = 30  # seconds
+
+
 def sync_mirror(cfg: Config, remote: Remote) -> dict[str, int]:
     """Bring the local mirror up to date with the server. Returns statistics."""
     mirror = cfg.mirror_dir
@@ -495,46 +617,71 @@ def sync_mirror(cfg: Config, remote: Remote) -> dict[str, int]:
     failures: list[str] = []
     root = cfg.sftp_remote_dir
 
-    for rel, entry in remote.walk(root, make_excluder(cfg.exclude)):
-        seen.add(rel)
-        local = mirror / rel
-        if entry.is_dir:
-            if local.exists() and not local.is_dir():
-                local.unlink()
-            local.mkdir(parents=True, exist_ok=True)
-            continue
-        stats["files"] += 1
-        key = [entry.size, entry.mtime]
-        if local.is_dir():
-            shutil.rmtree(local)
-        if (
-            entry.mtime
-            and manifest.get(rel) == key
-            and local.is_file()
-            and local.stat().st_size == entry.size
-        ):
-            continue
-        remote_path = str(PurePosixPath(root) / rel)
-        try:
-            remote.download(remote_path, local)
-        except Remote.PERMANENT as e:
-            # The file vanished or is unreadable: not worth failing the whole backup.
-            log.warning("skipping %s: %s", rel, e)
-            manifest.pop(rel, None)
-            seen.discard(rel)
-            stats["skipped"] += 1
-            continue
-        except Remote.TRANSIENT as e:
-            log.error("failed to download %s: %s", rel, e)
-            failures.append(rel)
-            continue
-        manifest[rel] = key
-        stats["downloaded"] += 1
-        stats["bytes"] += entry.size
-        if stats["downloaded"] % 100 == 0:
-            _save_manifest(cfg.manifest_path, manifest)  # keep progress if interrupted
+    # 1. Scan the server, so the download has a known total.
+    files: list[tuple[str, Entry]] = []
+    with Progress("scanning", None, unit="files") as scan:
+        for rel, entry in remote.walk(root, make_excluder(cfg.exclude)):
+            seen.add(rel)
+            local = mirror / rel
+            if entry.is_dir:
+                if local.exists() and not local.is_dir():
+                    local.unlink()
+                local.mkdir(parents=True, exist_ok=True)
+                continue
+            if local.is_dir():
+                shutil.rmtree(local)
+            files.append((rel, entry))
+            scan.update(1)
+    todo = [(rel, e) for rel, e in files if not _unchanged(mirror / rel, e, manifest.get(rel))]
+    stats["files"] = len(files)
+    todo_bytes = sum(e.size for _, e in todo)
+    log.info(
+        "server has %d files (%s); %d new or changed (%s) to download",
+        len(files), _human(sum(e.size for _, e in files)), len(todo), _human(todo_bytes),
+    )
+    todo_rels = {rel for rel, _ in todo}
+    for rel, entry in files:  # already current: record them so the manifest is complete
+        if rel not in todo_rels and entry.mtime:
+            manifest[rel] = [entry.size, entry.mtime]
 
-    # Remove local files and dirs that no longer exist on the server (deepest first).
+    # 2. Download what changed.
+    last_save = time.monotonic()
+    with Progress("downloading", todo_bytes) as bar:
+        for i, (rel, entry) in enumerate(todo, 1):
+            bar.note(f"{i}/{len(todo)} {_short(rel)}")
+            done = [0]
+
+            def on_bytes(transferred, _total, done=done):
+                if transferred > done[0]:  # a retry restarts at 0: don't count twice
+                    bar.update(transferred - done[0])
+                    done[0] = transferred
+
+            mtime = int(entry.mtime) if entry.mtime.isdigit() else None
+            try:
+                remote.download(str(PurePosixPath(root) / rel), mirror / rel, on_bytes, mtime)
+            except Remote.PERMANENT as e:
+                # The file vanished or is unreadable: not worth failing the whole backup.
+                log.warning("skipping %s: %s", rel, e)
+                manifest.pop(rel, None)
+                seen.discard(rel)
+                stats["skipped"] += 1
+                bar.skip(entry.size - done[0])
+                continue
+            except Remote.TRANSIENT as e:
+                log.error("failed to download %s: %s", rel, e)
+                failures.append(rel)
+                bar.skip(entry.size - done[0])
+                continue
+            if entry.size > done[0]:  # the callback can stop short of the final chunk
+                bar.update(entry.size - done[0])
+            manifest[rel] = [entry.size, entry.mtime]
+            stats["downloaded"] += 1
+            stats["bytes"] += entry.size
+            if time.monotonic() - last_save >= MANIFEST_SAVE_EVERY:
+                _save_manifest(cfg.manifest_path, manifest)  # keep progress if interrupted
+                last_save = time.monotonic()
+
+    # 3. Remove local files and dirs that no longer exist on the server (deepest first).
     for path in sorted(mirror.rglob("*"), key=lambda p: len(p.parts), reverse=True):
         rel = path.relative_to(mirror).as_posix()
         if rel in seen or rel in failures:
@@ -544,7 +691,8 @@ def sync_mirror(cfg: Config, remote: Remote) -> dict[str, int]:
                 path.rmdir()
         else:
             path.unlink()
-            stats["deleted"] += 1
+            if not path.name.endswith(PART_SUFFIX):
+                stats["deleted"] += 1
         manifest.pop(rel, None)
     for rel in [r for r in manifest if r not in seen]:
         manifest.pop(rel)
@@ -574,12 +722,37 @@ def list_archives(backup_dir: Path) -> dict[datetime, Path]:
     return found
 
 
+class _CountingReader:
+    """File wrapper that reports bytes as tarfile reads them, for archive progress."""
+
+    def __init__(self, f, progress: Progress):
+        self.f, self.progress = f, progress
+
+    def read(self, size=-1):
+        data = self.f.read(size)
+        self.progress.update(len(data))
+        return data
+
+
 def make_archive(cfg: Config, stamp: datetime) -> Path:
     final = cfg.backup_dir / archive_name(stamp)
     tmp = final.with_name(final.name + PART_SUFFIX)
+    mirror = cfg.mirror_dir
+    paths = sorted(mirror.rglob("*"))
+    total = sum(p.stat().st_size for p in paths if p.is_file() and not p.is_symlink())
     try:
-        with tarfile.open(tmp, "w:gz", compresslevel=cfg.compress_level) as tar:
-            tar.add(cfg.mirror_dir, arcname="server")
+        with Progress("archiving", total) as bar, tarfile.open(
+            tmp, "w:gz", compresslevel=cfg.compress_level
+        ) as tar:
+            tar.add(mirror, arcname="server", recursive=False)
+            for path in paths:
+                info = tar.gettarinfo(path, arcname=f"server/{path.relative_to(mirror).as_posix()}")
+                if info.isreg():
+                    bar.note(_short(path.relative_to(mirror).as_posix()))
+                    with open(path, "rb") as f:
+                        tar.addfile(info, _CountingReader(f, bar))
+                else:
+                    tar.addfile(info)
         os.replace(tmp, final)
     finally:
         tmp.unlink(missing_ok=True)

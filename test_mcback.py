@@ -462,3 +462,56 @@ def test_system_zone(monkeypatch):
     # macOS style /etc/localtime target
     monkeypatch.setenv("TZ", "/var/db/timezone/zoneinfo/America/Denver")
     assert mcback.system_zone() == ZoneInfo("America/Denver")
+
+
+# --------------------------------------------------------------------------- progress / resume
+
+
+def test_resume_without_manifest_and_progress_lines(server, monkeypatch, caplog):
+    root, env, _ = server
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(mcback.Progress, "LOG_EVERY", 0)  # log every update (no terminal here)
+    assert mcback.main(["--env", str(env), "backup"]) == 0
+    assert "server has 4 files" in caplog.text and "4 new or changed" in caplog.text
+    assert "downloading: " in caplog.text and "(100%)" in caplog.text
+    assert "archiving: " in caplog.text and "scanning: " in caplog.text
+
+    # Server timestamps are kept on mirrored files and inside the archive.
+    remote_mtime = int((root / "world/level.dat").stat().st_mtime)
+    archive = max((env.parent / "backups").glob("mcback-*.tar.gz"))
+    with tarfile.open(archive) as tar:
+        assert tar.getmember("server/world/level.dat").mtime == remote_mtime
+
+    # An interrupted run may not have saved its manifest: files already in the mirror
+    # with the server's size and mtime must not be downloaded again.
+    (env.parent / "backups" / ".mirror-manifest.json").unlink()
+    (env.parent / "backups" / ".mirror" / "world" / "junk.mcback-part").write_bytes(b"x")
+    caplog.clear()
+    time.sleep(1.1)
+    assert mcback.main(["--env", str(env), "backup"]) == 0
+    assert "0 new or changed" in caplog.text and "0 downloaded" in caplog.text
+    assert "0 deleted" in caplog.text  # the stray partial file is removed but not counted
+    assert not (env.parent / "backups" / ".mirror" / "world" / "junk.mcback-part").exists()
+
+
+def test_progress_reports_eta_ignoring_skipped(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(mcback.Progress, "LOG_EVERY", 0)
+    clock = [100.0]
+    monkeypatch.setattr(mcback.time, "monotonic", lambda: clock[0])
+    with mcback.Progress("downloading", 4 * 1024**3) as bar:
+        bar.skip(1024**3)  # a 1 GiB file vanished: done, but not part of the speed
+        clock[0] += 512
+        bar.update(1024**3)  # 1 GiB in 512 s = 2 MiB/s; 2 GiB left -> 1024 s
+    assert "downloading: 2.0 GiB / 4.0 GiB (50%), 2.0 MiB/s, about 17m04s left" in caplog.text
+
+
+def test_progress_bar_on_a_terminal(monkeypatch, capsys):
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True, raising=False)
+    with mcback.Progress("downloading", 3 * 1024**2) as bar:
+        assert bar._bar is not None
+        bar.note("1/2 world/region/r.0.0.mca")
+        bar.update(2 * 1024**2)
+        bar.skip(1024**2)
+    err = capsys.readouterr().err
+    assert "downloading" in err and "100%" in err

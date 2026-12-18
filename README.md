@@ -34,7 +34,7 @@ micromamba create -f environment.yml
 micromamba activate mcback
 ```
 
-`environment.yml` installs Python 3.13, `paramiko` (SFTP), `python-dotenv` (settings) and `pytest` (tests only).
+`environment.yml` installs Python 3.13, `paramiko` (SFTP), `python-dotenv` (settings), `alive-progress` (progress bars) and `pytest` (tests only).
 
 To pick up later changes to `environment.yml`:
 
@@ -93,6 +93,26 @@ The first time you connect to a server, `check` shows its host key fingerprint a
 ### `backup`
 
 Runs one backup, then applies the retention policy. Use this from cron, or to take a backup on demand.
+
+It reports progress through three stages:
+
+1. **scanning:** lists every file on the server and counts them.
+2. **downloading:** fetches only new or changed files. It first logs a summary such as `server has 3066 files (5.1 GiB); 212 new or changed (310.4 MiB) to download`.
+3. **archiving:** compresses the mirror into the archive.
+
+In a terminal each stage shows an animated bar with the amount done, speed, time remaining and current file:
+
+```
+downloading |██████████████▌                         | ▃▅▇ 1.9GiB/5.1GiB [37%] in 15:42 (2.1MiB/s, eta: 26:10) 1204/3066 world/region/r.-3.-5.mca
+```
+
+When output isn't a terminal (the daemon under launchd or systemd, cron, piped output, or a `!` command in Claude Code), it logs a progress line every 30 seconds instead:
+
+```
+2026-12-17 22:10:41 INFO    downloading: 1.9 GiB / 5.1 GiB (37%), 2.1 MiB/s, about 26m10s left
+```
+
+**The first backup downloads the whole server**, which can take a long time; at 2 MB/s, 5 GB takes about 40 minutes. Later runs download only what changed. If a run is interrupted, nothing is lost: the next run skips every file it already has and continues from there.
 
 ### `prune [--dry-run]`
 
@@ -323,7 +343,7 @@ micromamba run -n mcback python mcback.py daemon
 | `test_mcback.py` | Test suite. |
 | `backups/mcback-YYYYMMDDTHHMMSSZ.tar.gz` | Backup archives. The timestamp in the name is in UTC; `list` shows local time. |
 | `backups/.mirror/` | Uncompressed copy of the server from the last run, used to download only what changed. Safe to delete; the next run downloads everything again. |
-| `backups/.mirror-manifest.json` | Size and modification time of each mirrored file, used to detect changes. |
+| `backups/.mirror-manifest.json` | Size and modification time of each mirrored file, used to detect changes. Saved every 30 seconds during a download. Mirrored files also keep the server's modification times, so even if this file is lost, files already downloaded aren't fetched again. |
 | `backups/mcback.log` | Log file. Rotates at 2 MB and keeps 3 old copies. |
 | `backups/.lock` | Stops runs from overlapping. |
 | `*.mcback-part` | Unfinished downloads and archives. They're cleaned up automatically. |
@@ -366,6 +386,7 @@ Excluded paths (such as `logs/`) aren't in the archives, so restoring leaves tho
 | `SFTP login failed` | Wrong username or password. Copy them from the panel's SFTP details; the username often includes a server ID suffix. |
 | `RCON unavailable ...` | The RCON port isn't reachable or the password is wrong. Backups still run, without pausing saves. Check `server.properties` and whether your host opens the RCON port. |
 | `N file(s) failed to download ... no archive made` | Network trouble persisted through 3 attempts. The mirror keeps what did download, so the next run finishes faster. |
+| Nothing seems to happen for a long time | The first backup downloads the whole server. Run it in a terminal to see the progress bar; elsewhere, progress lines appear every 30 seconds. An interrupted run resumes where it left off. |
 | `skipping <file>: ...` | A file disappeared or couldn't be read during the copy (usually a temporary file). It's left out and the backup continues. |
 | `another mcback run is already in progress` | A previous run is still going. If none is, a stale lock can't block you; this message only appears while a real run holds the lock. |
 | `could not re-enable saves` | Run `save-on` in the server console. Until you do, the server won't save the world. |

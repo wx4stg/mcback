@@ -5,5 +5,6 @@ dependencies:
   - python=3.13
   - paramiko           # SFTP client (also provides the test SFTP server)
   - python-dotenv      # loads secrets/config from .env
+  - alive-progress     # progress bars
   # --- testing only ---
   - pytest
