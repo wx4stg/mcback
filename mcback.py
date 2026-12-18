@@ -30,6 +30,7 @@ import json
 import logging
 import logging.handlers
 import os
+import plistlib
 import re
 import shutil
 import signal
@@ -45,7 +46,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path, PurePosixPath
 from typing import Iterator
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import paramiko
 from dotenv import dotenv_values
@@ -61,6 +62,9 @@ ARCHIVE_RE = re.compile(rf"^{ARCHIVE_PREFIX}(\d{{8}}T\d{{6}}Z){re.escape(ARCHIVE
 MIRROR_NAME = ".mirror"
 MANIFEST_NAME = ".mirror-manifest.json"
 PART_SUFFIX = ".mcback-part"
+LAUNCHD_LABEL = "local.mcback"
+DAEMON_TICK = 30  # seconds between wall-clock checks while the daemon waits
+RETRY_AFTER_FAILURE = 300  # retry a failed backup this soon instead of waiting a full interval
 
 
 class BackupError(Exception):
@@ -68,6 +72,32 @@ class BackupError(Exception):
 
 
 # --------------------------------------------------------------------------- config
+
+
+def system_zone() -> tzinfo:
+    """The system's IANA time zone, so daylight-saving changes are handled.
+
+    datetime.now().astimezone() only gives a fixed UTC offset, which is wrong for half
+    the year. Linux and macOS both point /etc/localtime at a zoneinfo file
+    (macOS: /var/db/timezone/zoneinfo/<Area/City>), so the zone name can be read off it.
+    """
+    candidates = []
+    tz_env = os.environ.get("TZ", "").lstrip(":")
+    if tz_env:
+        candidates.append(tz_env)
+    for resolve in (os.readlink, os.path.realpath):
+        try:
+            candidates.append(resolve("/etc/localtime"))
+        except OSError:
+            pass
+    for value in candidates:
+        m = re.search(r"zoneinfo(?:\.default)?/(.+)$", value)
+        name = m[1] if m else value
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            continue
+    return datetime.now().astimezone().tzinfo
 
 
 @dataclass
@@ -84,7 +114,7 @@ class Config:
     exclude: list[str] = field(default_factory=list)
     compress_level: int = 6
     interval_minutes: int = 60
-    tz: tzinfo = field(default_factory=lambda: datetime.now().astimezone().tzinfo)
+    tz: tzinfo = field(default_factory=lambda: system_zone())
     rcon_host: str = ""
     rcon_port: int = 25575
     rcon_password: str = field(default="", repr=False)
@@ -135,7 +165,10 @@ def load_config(env_file: Path) -> Config:
         return p if p.is_absolute() else env_file.resolve().parent / p
 
     tz_name = get("TIMEZONE")
-    tz = ZoneInfo(tz_name) if tz_name else datetime.now().astimezone().tzinfo
+    try:
+        tz = ZoneInfo(tz_name) if tz_name else system_zone()
+    except (ZoneInfoNotFoundError, ValueError):
+        raise BackupError(f"unknown MCBACK_TIMEZONE: {tz_name!r}") from None
     key_file = get("SFTP_KEY_FILE")
     # Accept the address as panels often show it: sftp://host:port
     m = re.fullmatch(r"(?:sftp://)?([^:/\s]+)(?::(\d+))?/?", get("SFTP_HOST"))
@@ -736,6 +769,26 @@ def cmd_check(cfg: Config, args) -> None:
         log.info("RCON not configured (optional)")
 
 
+def sleep_until(stop: threading.Event, when: float) -> None:
+    """Wait until wall-clock time `when` (or until stopped).
+
+    Event.wait() counts on a clock that pauses while the computer sleeps (both macOS
+    and Linux), so one long wait would wake hours late after a laptop's lid is opened.
+    Waking every DAEMON_TICK seconds to compare against the wall clock avoids that:
+    a backup that came due during sleep runs within DAEMON_TICK seconds of waking.
+    """
+    while not stop.is_set():
+        remaining = when - time.time()
+        if remaining <= 0:
+            return
+        stop.wait(min(remaining, DAEMON_TICK))
+
+
+def next_slot(now: float, interval: int) -> float:
+    """Next multiple of the interval, e.g. the top of the next hour."""
+    return (now // interval + 1) * interval
+
+
 def cmd_daemon(cfg: Config, args) -> None:
     stop = threading.Event()
 
@@ -747,17 +800,139 @@ def cmd_daemon(cfg: Config, args) -> None:
     signal.signal(signal.SIGINT, on_signal)
     interval = cfg.interval_minutes * 60
     log.info("daemon started: backing up every %d minutes", cfg.interval_minutes)
-    first = True
+    if args.wait:
+        sleep_until(stop, next_slot(time.time(), interval))
     while not stop.is_set():
-        if not first or not args.wait:
-            try:
-                run_backup(cfg)
-            except Exception as e:  # keep the daemon alive; next run will retry
-                log.error("backup failed: %s", e, exc_info=not isinstance(e, BackupError))
-        first = False
-        next_run = (time.time() // interval + 1) * interval  # aligned, e.g. top of the hour
-        log.info("next backup at %s", datetime.fromtimestamp(next_run, cfg.tz).strftime("%H:%M"))
-        stop.wait(max(0, next_run - time.time()))
+        try:
+            run_backup(cfg)
+            ok = True
+        except Exception as e:  # keep the daemon alive and try again later
+            log.error("backup failed: %s", e, exc_info=not isinstance(e, BackupError))
+            ok = False
+        next_run = next_slot(time.time(), interval)
+        if not ok:
+            # Often the network isn't back yet just after waking from sleep.
+            next_run = min(next_run, time.time() + RETRY_AFTER_FAILURE)
+        log.info(
+            "next %s at %s", "backup" if ok else "attempt",
+            datetime.fromtimestamp(next_run, cfg.tz).strftime("%H:%M"),
+        )
+        sleep_until(stop, next_run)
+
+
+# --------------------------------------------------------------------------- service
+
+
+def _systemd_quote(arg: str) -> str:
+    if arg and not re.search(r'[\s"\'\\$%;]', arg):
+        return arg
+    return '"' + arg.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
+
+
+def service_definition(env_file: Path, system: str) -> tuple[Path, bytes, list[str]]:
+    """Build the per-user service that runs `daemon`: (path, file content, commands to enable)."""
+    script = Path(__file__).resolve()
+    argv = [sys.executable, str(script), "--env", str(env_file.resolve()), "daemon"]
+    home = Path.home()
+    if system == "darwin":
+        path = home / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+        log_file = home / "Library" / "Logs" / "mcback.log"
+        content = plistlib.dumps({
+            "Label": LAUNCHD_LABEL,
+            "ProgramArguments": argv,
+            "WorkingDirectory": str(script.parent),
+            "RunAtLoad": True,
+            # Restart after a crash, but not after a clean stop (SIGTERM -> exit 0).
+            "KeepAlive": {"SuccessfulExit": False},
+            "ThrottleInterval": 60,
+            "StandardOutPath": str(log_file),
+            "StandardErrorPath": str(log_file),
+        })
+        domain = f"gui/{os.getuid()}"
+        commands = [
+            f"launchctl bootout {domain}/{LAUNCHD_LABEL} 2>/dev/null  # only if already loaded",
+            f"launchctl bootstrap {domain} '{path}'",
+            f"launchctl print {domain}/{LAUNCHD_LABEL} | head -20   # status",
+            f"tail -f '{log_file}'",
+        ]
+    elif system == "linux":
+        path = home / ".config" / "systemd" / "user" / "mcback.service"
+        content = (
+            "[Unit]\n"
+            "Description=mcback Minecraft server backups\n"
+            "After=network-online.target\n"
+            "Wants=network-online.target\n\n"
+            "[Service]\n"
+            f"WorkingDirectory={_systemd_quote(str(script.parent))}\n"
+            f"ExecStart={' '.join(_systemd_quote(a) for a in argv)}\n"
+            "Restart=on-failure\n"
+            "RestartSec=60\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n"
+        ).encode()
+        commands = [
+            "systemctl --user daemon-reload",
+            "systemctl --user enable --now mcback",
+            "systemctl --user status mcback",
+            "journalctl --user -u mcback -f",
+            "loginctl enable-linger \"$USER\"   # keep running while logged out",
+        ]
+    else:
+        raise BackupError(f"install-service supports macOS and Linux, not {system!r}")
+    return path, content, commands
+
+
+# macOS privacy protection (TCC) blocks background agents from these folders unless
+# the Python binary is granted Full Disk Access.
+_MACOS_PROTECTED = ("Desktop", "Documents", "Downloads", "Library/Mobile Documents")
+
+
+def _macos_protected(paths: list[Path]) -> list[Path]:
+    home = Path.home()
+    hits = []
+    for p in paths:
+        try:
+            rel = p.resolve().relative_to(home).as_posix()
+        except ValueError:
+            continue
+        if any(rel == d or rel.startswith(d + "/") for d in _MACOS_PROTECTED):
+            hits.append(p)
+    return hits
+
+
+def cmd_install_service(args) -> None:
+    env_file: Path = args.env
+    if not env_file.is_file():
+        raise BackupError(f"{env_file} not found: run `python mcback.py setup` first")
+    cfg = load_config(env_file)
+    system = args.platform or sys.platform
+    path, content, commands = service_definition(env_file, system)
+    if args.print:
+        sys.stdout.write(content.decode())
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existed = path.exists()
+    path.write_bytes(content)
+    print(f"{'Replaced' if existed else 'Wrote'} {path}")
+    if system == "darwin":
+        (Path.home() / "Library" / "Logs").mkdir(parents=True, exist_ok=True)
+        blocked = _macos_protected([Path(__file__), env_file, cfg.backup_dir])
+        if blocked:
+            print(
+                "\nWARNING: macOS blocks background agents from Desktop, Documents, Downloads"
+                "\nand iCloud Drive. These paths are in a protected folder:"
+            )
+            for p in blocked:
+                print(f"  {p}")
+            print(
+                "Either move the project (and MCBACK_BACKUP_DIR) somewhere like ~/mcback, or"
+                "\ngrant Full Disk Access to this Python in System Settings > Privacy & Security:"
+                f"\n  {Path(sys.executable).resolve()}"
+            )
+    print("\nTo start it now and at every login, run:")
+    for c in commands:
+        print(f"  {c}")
+    print("\nThe daemon uses the settings in", env_file.resolve())
 
 
 SETUP_FIELDS = [
@@ -846,11 +1021,25 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("list", help="list backups and why each is kept")
     p = sub.add_parser("daemon", help="run forever, backing up every MCBACK_INTERVAL_MINUTES")
     p.add_argument("--wait", action="store_true", help="wait for the first scheduled slot instead of backing up at start")
+    p = sub.add_parser(
+        "install-service",
+        help="run the daemon at login: writes a launchd agent (macOS) or systemd user unit (Linux)",
+    )
+    p.add_argument("--print", action="store_true", help="print the service file instead of writing it")
+    p.add_argument("--platform", choices=["darwin", "linux"], help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     if args.command == "setup":
         setup_logging(None, args.verbose)
         cmd_setup(args)
+        return 0
+    if args.command == "install-service":
+        setup_logging(None, args.verbose)
+        try:
+            cmd_install_service(args)
+        except BackupError as e:
+            log.error("%s", e)
+            return 2
         return 0
 
     try:

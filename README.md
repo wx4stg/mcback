@@ -25,7 +25,7 @@ Each backup run:
 
 ## Installation
 
-Requires [micromamba](https://mamba.readthedocs.io/). Everything runs inside the `mcback` environment, so nothing is installed system-wide.
+Works on **Linux** and **macOS** (Intel and Apple silicon). Requires [micromamba](https://mamba.readthedocs.io/); on macOS you can install it with `brew install micromamba`. Everything runs inside the `mcback` environment, so nothing is installed system-wide.
 
 ```sh
 micromamba create -f environment.yml
@@ -48,7 +48,7 @@ python mcback.py setup     # enter the SFTP details from your hosting panel
 python mcback.py check     # test the login and confirm the server's host key
 python mcback.py backup    # take a first backup
 python mcback.py list      # see what's in the archive
-python mcback.py daemon    # keep backing up every hour
+python mcback.py install-service   # back up every hour in the background, from login
 ```
 
 ## Commands
@@ -118,12 +118,34 @@ Runs until stopped, taking a backup every `MCBACK_INTERVAL_MINUTES`.
 
 - **Start:** it takes a backup right away, unless you pass `--wait`.
 - **Timing:** runs fall on even multiples of the interval. With 60 that's the top of every hour; with 30, `:00` and `:30`.
-- **Failures:** a failed backup is logged, and the next scheduled run tries again.
+- **Failures:** a failed backup is logged and retried after 5 minutes, or at the next scheduled time if that comes sooner. This covers the usual failure just after waking from sleep, when the network isn't back yet.
+- **Sleep:** if the computer was asleep when a backup was due, it runs within 30 seconds of waking. Missed runs aren't repeated: one backup catches up.
 - **Stopping:** `SIGTERM` or `Ctrl+C` stops it once the current backup finishes.
+
+To keep the daemon running in the background, use [`install-service`](#install-service---print).
 
 | Option | Description |
 |---|---|
 | `--wait` | Skip the backup at startup and wait for the first scheduled time. |
+
+### `install-service [--print]`
+
+Sets up a per-user background service that runs `daemon` at login and restarts it if it crashes:
+
+| Platform | Writes | Log of the service itself |
+|---|---|---|
+| macOS | launchd agent `~/Library/LaunchAgents/local.mcback.plist` | `~/Library/Logs/mcback.log` |
+| Linux | systemd user unit `~/.config/systemd/user/mcback.service` | `journalctl --user -u mcback` |
+
+The file points at the Python of the environment you run it with, at this copy of `mcback.py`, and at the settings file (`--env`). There's nothing to edit by hand. Run it again after moving the project or recreating the environment; it replaces the old file.
+
+It only writes the file. It then prints the commands that start the service (`launchctl bootstrap ...` or `systemctl --user enable --now mcback`), so you decide when it starts. See [Running automatically](#running-automatically).
+
+On macOS it also warns if the project, the settings file or `MCBACK_BACKUP_DIR` is somewhere macOS doesn't let background services read (see [below](#macos-protected-folders)).
+
+| Option | Description |
+|---|---|
+| `--print` | Print the service file instead of writing it. |
 
 ### Exit codes
 
@@ -131,7 +153,7 @@ Runs until stopped, taking a backup every `MCBACK_INTERVAL_MINUTES`.
 |---|---|
 | `0` | Success |
 | `1` | The backup or connection failed: a download error, a login failure, a host key problem, or another run already in progress |
-| `2` | Settings are missing or invalid |
+| `2` | Settings are missing or invalid, or `install-service` couldn't run |
 
 ## Settings
 
@@ -206,7 +228,7 @@ If you add an exclusion later, the matching files are removed from the mirror on
 | Setting | Default | Description |
 |---|---|---|
 | `MCBACK_INTERVAL_MINUTES` | `60` | How often `daemon` backs up. Values that divide evenly into an hour or a day (15, 30, 60, 120, ...) keep runs at predictable clock times. This doesn't affect the `backup` command, whose schedule is set by whatever runs it. |
-| `MCBACK_TIMEZONE` | *(system time zone)* | IANA time zone used to decide where days, weeks and months begin for retention, e.g. `America/New_York`. |
+| `MCBACK_TIMEZONE` | *(system time zone)* | IANA time zone used to decide where days, weeks and months begin for retention, e.g. `America/New_York`. When blank, the system's zone is read from `TZ` or `/etc/localtime` on both Linux and macOS, so daylight-saving changes are handled. |
 
 ## Retention policy
 
@@ -233,33 +255,55 @@ Use `python mcback.py list` to see why each archive is kept, and `prune --dry-ru
 
 ## Running automatically
 
-The backup only runs while something keeps mcback going. Choose one of the following.
+The backup only runs while something keeps mcback going. The simplest way is a background service that runs `daemon`.
 
-### Option 1: systemd user service (recommended on Linux)
-
-`mcback.service` runs `mcback.py daemon` with the environment's Python and restarts it if it crashes. Its paths assume the project is in `~/Desktop/projects/mcback` and micromamba is in `~/micromamba`; edit them if yours differ.
+### macOS: launchd agent
 
 ```sh
-mkdir -p ~/.config/systemd/user
-cp mcback.service ~/.config/systemd/user/
+python mcback.py install-service
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.mcback.plist
+```
+
+- It runs while you're logged in, starts at every login, and restarts if it crashes.
+- **Status:** `launchctl print gui/$(id -u)/local.mcback | head -20`
+- **Log:** `tail -f ~/Library/Logs/mcback.log` (also `backups/mcback.log`).
+- **Stop and remove:** `launchctl bootout gui/$(id -u)/local.mcback`, then delete the plist.
+- **After changing `.env`:** run the `bootout` and `bootstrap` commands again to restart.
+
+A sleeping Mac doesn't run backups. When it wakes, the backup that came due runs within 30 seconds, and a failed attempt is retried after 5 minutes. To back up through the night, keep the Mac awake while plugged in: on a laptop, turn on *Prevent automatic sleeping on power adapter when the display is off*; on a desktop, *Prevent automatic sleeping when the display is off*. Both are in System Settings > Displays > Advanced, or System Settings > Energy.
+
+#### macOS protected folders
+
+macOS doesn't let background services read **Desktop**, **Documents**, **Downloads** or **iCloud Drive** unless you allow it. If the project, `.env` or `MCBACK_BACKUP_DIR` is in one of them, the agent fails with `Operation not permitted`. Either:
+
+- move the project somewhere like `~/mcback` (and run `install-service` again), or
+- in System Settings > Privacy & Security > Full Disk Access, add the Python that `install-service` names, e.g. `~/micromamba/envs/mcback/bin/python3.13`. Press `Cmd+Shift+G` in the file picker to type the path.
+
+### Linux: systemd user service
+
+```sh
+python mcback.py install-service
 systemctl --user daemon-reload
 systemctl --user enable --now mcback
-systemctl --user status mcback
-journalctl --user -u mcback -f          # follow the log
 loginctl enable-linger "$USER"          # keep it running while you're logged out
 ```
 
-### Option 2: cron
+- **Status:** `systemctl --user status mcback`
+- **Log:** `journalctl --user -u mcback -f` (also `backups/mcback.log`).
+- **Stop and remove:** `systemctl --user disable --now mcback`, then delete the unit file.
+- **After changing `.env`:** `systemctl --user restart mcback`
 
-Run a single backup on a schedule. Call the environment's Python directly:
+### Alternative: cron
+
+Instead of the daemon, cron can run a single backup on a schedule. Call the environment's Python directly:
 
 ```cron
 0 * * * * $HOME/micromamba/envs/mcback/bin/python $HOME/Desktop/projects/mcback/mcback.py backup
 ```
 
-A lock file stops a slow run from overlapping the next one; the second run exits with code 1.
+A lock file stops a slow run from overlapping the next one; the second run exits with code 1. On macOS, cron skips runs while the Mac sleeps and is subject to the same protected-folder rules, so prefer the launchd agent there.
 
-### Option 3: in a terminal
+### In a terminal
 
 ```sh
 micromamba run -n mcback python mcback.py daemon
@@ -274,7 +318,6 @@ micromamba run -n mcback python mcback.py daemon
 | `.env` | Your settings and secrets. Gitignored, mode `600`. |
 | `.env.example` | Commented settings template. Safe to commit. |
 | `known_hosts` | SFTP server host keys you've trusted. Not secret, but gitignored because it's specific to this machine and names your server. |
-| `mcback.service` | systemd user unit for running `daemon`. |
 | `test_mcback.py` | Test suite. |
 | `backups/mcback-YYYYMMDDTHHMMSSZ.tar.gz` | Backup archives. The timestamp in the name is in UTC; `list` shows local time. |
 | `backups/.mirror/` | Uncompressed copy of the server from the last run, used to download only what changed. Safe to delete; the next run downloads everything again. |
@@ -324,6 +367,7 @@ Excluded paths (such as `logs/`) aren't in the archives, so restoring leaves tho
 | `skipping <file>: ...` | A file disappeared or couldn't be read during the copy (usually a temporary file). It's left out and the backup continues. |
 | `another mcback run is already in progress` | A previous run is still going. If none is, a stale lock can't block you; this message only appears while a real run holds the lock. |
 | `could not re-enable saves` | Run `save-on` in the server console. Until you do, the server won't save the world. |
+| `Operation not permitted` (macOS, in `~/Library/Logs/mcback.log`) | The agent can't read a protected folder. See [macOS protected folders](#macos-protected-folders). |
 
 Add `-v` to any command for more detail. The full history is in `backups/mcback.log`.
 

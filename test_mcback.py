@@ -2,8 +2,10 @@
 
 import logging
 import os
+import plistlib
 import socket
 import struct
+import sys
 import tarfile
 import threading
 import time
@@ -360,3 +362,103 @@ def test_missing_secrets_and_bad_rcon(tmp_path, server, caplog):
     caplog.clear()
     assert mcback.main(["--env", str(good_env), "backup"]) == 0
     assert "RCON unavailable" in caplog.text
+
+
+# --------------------------------------------------------------------------- daemon / service
+
+
+def test_sleep_until_survives_system_sleep(monkeypatch):
+    """Event.wait's clock pauses during sleep; the wall clock doesn't. Simulate a laptop
+    that sleeps for 8 hours during the first wait: the due backup must not be delayed."""
+    clock = [1_000_000.0]
+    monkeypatch.setattr(mcback.time, "time", lambda: clock[0])
+    waits = []
+
+    class FakeStop:
+        def is_set(self):
+            return False
+
+        def wait(self, timeout):
+            waits.append(timeout)
+            clock[0] += 8 * 3600 if len(waits) == 1 else timeout
+
+    mcback.sleep_until(FakeStop(), clock[0] + 1800)
+    assert waits == [mcback.DAEMON_TICK]  # woke within one tick of the lid opening
+
+
+def test_next_slot_is_aligned():
+    assert mcback.next_slot(3600 * 5 + 1, 3600) == 3600 * 6
+    assert mcback.next_slot(3600 * 5, 3600) == 3600 * 6
+    assert mcback.next_slot(1800 * 3 + 7, 1800) == 1800 * 4
+
+
+def test_daemon_retries_soon_after_failure(server, monkeypatch):
+    _, env, _ = server
+    cfg = mcback.load_config(env)
+    cfg.interval_minutes = 1440  # next regular slot is up to a day away
+    monkeypatch.setattr(mcback.signal, "signal", lambda *a: None)
+
+    def fail(_cfg):
+        raise mcback.BackupError("network unreachable")
+
+    monkeypatch.setattr(mcback, "run_backup", fail)
+    targets = []
+
+    def fake_sleep(stop, when):
+        targets.append(when - time.time())
+        stop.set()
+
+    monkeypatch.setattr(mcback, "sleep_until", fake_sleep)
+    mcback.cmd_daemon(cfg, type("A", (), {"wait": False})())
+    assert len(targets) == 1 and abs(targets[0] - mcback.RETRY_AFTER_FAILURE) < 5
+
+
+def test_launchd_agent(tmp_path):
+    env = tmp_path / "my settings" / ".env"
+    env.parent.mkdir()
+    env.write_text("x")
+    path, content, commands = mcback.service_definition(env, "darwin")
+    plist = plistlib.loads(content)
+    assert path == Path.home() / "Library/LaunchAgents/local.mcback.plist"
+    assert plist["Label"] == "local.mcback"
+    assert plist["ProgramArguments"][-3:] == ["--env", str(env.resolve()), "daemon"]
+    assert plist["ProgramArguments"][0] == sys.executable
+    assert plist["RunAtLoad"] is True and plist["KeepAlive"] == {"SuccessfulExit": False}
+    assert any("launchctl bootstrap" in c for c in commands)
+
+
+def test_systemd_unit_quotes_paths(tmp_path):
+    env = tmp_path / "my settings" / ".env"
+    env.parent.mkdir()
+    env.write_text("x")
+    path, content, _ = mcback.service_definition(env, "linux")
+    text = content.decode()
+    assert path == Path.home() / ".config/systemd/user/mcback.service"
+    assert f'"{env.resolve()}" daemon' in text
+    with pytest.raises(mcback.BackupError):
+        mcback.service_definition(env, "win32")
+
+
+def test_install_service_writes_file_and_warns_about_protected_folders(server, monkeypatch, tmp_path, capsys):
+    _, env, _ = server
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    assert mcback.main(["--env", str(env), "install-service", "--platform", "darwin"]) == 0
+    plist = home / "Library/LaunchAgents/local.mcback.plist"
+    assert plistlib.loads(plist.read_bytes())["Label"] == "local.mcback"
+    assert (home / "Library/Logs").is_dir()
+    assert "WARNING" not in capsys.readouterr().out  # tmp_path isn't under ~/Desktop
+
+    assert mcback._macos_protected([home / "Desktop/projects/x", home / "mcback", Path("/opt/x")]) == [
+        home / "Desktop/projects/x"
+    ]
+
+
+def test_system_zone(monkeypatch):
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    assert mcback.system_zone() == ZoneInfo("Europe/Berlin")
+    monkeypatch.setenv("TZ", ":/usr/share/zoneinfo/Asia/Tokyo")
+    assert mcback.system_zone() == ZoneInfo("Asia/Tokyo")
+    # macOS style /etc/localtime target
+    monkeypatch.setenv("TZ", "/var/db/timezone/zoneinfo/America/Denver")
+    assert mcback.system_zone() == ZoneInfo("America/Denver")
