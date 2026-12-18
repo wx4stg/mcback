@@ -1,0 +1,9 @@
+name: mcback
+channels:
+  - conda-forge
+dependencies:
+  - python=3.13
+  - paramiko           # SFTP client (also provides the test SFTP server)
+  - python-dotenv      # loads secrets/config from .env
+  # --- testing only ---
+  - pytest

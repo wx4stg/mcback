@@ -1,0 +1,362 @@
+"""Tests for mcback. Run with: micromamba run -n mcback pytest -q"""
+
+import logging
+import os
+import socket
+import struct
+import tarfile
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+import paramiko
+
+import mcback
+
+NY = ZoneInfo("America/New_York")
+UTC = timezone.utc
+
+
+# --------------------------------------------------------------------------- retention
+
+
+def simulate(start: datetime, end: datetime, step: timedelta, tz) -> set[datetime]:
+    """Take a backup every `step` and prune after each one, like the daemon does."""
+    kept: set[datetime] = set()
+    t = start
+    while t <= end:
+        kept.add(t)
+        plan = mcback.plan_retention(list(kept), t + timedelta(seconds=30), tz)
+        kept = set(plan)
+        t += step
+    return kept
+
+
+def test_rolling_hourly_backups_settle_on_policy():
+    # Thursday 2026-12-17 14:00 New York. Covers the Nov 1 DST change too.
+    now = datetime(2026, 12, 17, 14, 0, tzinfo=NY).astimezone(UTC)
+    kept = simulate(now - timedelta(days=75), now, timedelta(hours=1), NY)
+    plan = mcback.plan_retention(list(kept), now + timedelta(seconds=30), NY)
+    local = sorted(s.astimezone(NY) for s in kept)
+
+    # newest of last month (November): the 23:00 backup on Nov 30
+    assert datetime(2026, 11, 30, 23, 0, tzinfo=NY) in local
+    # end of last week (Mon Dec 7 - Sun Dec 13) and of the week before (Nov 30 - Dec 6)
+    assert datetime(2026, 12, 13, 23, 0, tzinfo=NY) in local
+    assert datetime(2026, 12, 6, 23, 0, tzinfo=NY) in local
+    # one per day for today and the 6 days before (Dec 11..17)
+    for day in range(11, 17):
+        assert datetime(2026, 12, day, 23, 0, tzinfo=NY) in local
+    # every hour of the last 24
+    for h in range(24):
+        assert now - timedelta(hours=h) in kept
+    # and nothing else. Overlaps: Dec 16 23:00 is within the last 24h, and the end of
+    # last week (Dec 13) is one of the 7 daily backups.
+    expected = {now - timedelta(hours=h) for h in range(24)} | {
+        datetime(2026, m, d, 23, 0, tzinfo=NY).astimezone(UTC)
+        for m, d in [(12, 11), (12, 12), (12, 13), (12, 14), (12, 15), (12, 6), (11, 30)]
+    }
+    assert kept == expected
+    assert all(plan[s] for s in kept)
+
+
+def test_irregular_backups_keep_newest_in_each_window():
+    now = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+    stamps = [
+        datetime(2026, 11, 3, 9, tzinfo=UTC),
+        datetime(2026, 11, 20, 9, tzinfo=UTC),   # end of last month (server was down after)
+        datetime(2026, 12, 8, 1, tzinfo=UTC),
+        datetime(2026, 12, 9, 1, tzinfo=UTC),    # end of last week
+        datetime(2026, 12, 2, 5, tzinfo=UTC),    # end of 2 weeks ago
+        datetime(2026, 12, 1, 5, tzinfo=UTC),
+        datetime(2026, 12, 17, 11, 10, tzinfo=UTC),
+        datetime(2026, 12, 17, 11, 40, tzinfo=UTC),  # same hour: only this one stays
+    ]
+    keep = mcback.plan_retention(stamps, now, UTC)
+    assert set(keep) == {stamps[1], stamps[3], stamps[4], stamps[7]}
+    assert "latest" in keep[stamps[7]]
+
+
+def test_future_and_empty():
+    assert mcback.plan_retention([], datetime.now(UTC), UTC) == {}
+    now = datetime(2026, 12, 17, tzinfo=UTC)
+    future = now + timedelta(days=3)
+    assert future in mcback.plan_retention([future], now, UTC)
+
+
+# --------------------------------------------------------------------------- end to end
+
+
+class FakeRcon(threading.Thread):
+    def __init__(self, password):
+        super().__init__(daemon=True)
+        self.password = password
+        self.commands: list[str] = []
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+
+    def run(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    while True:
+                        (n,) = struct.unpack("<i", conn.recv(4, socket.MSG_WAITALL))
+                        data = conn.recv(n, socket.MSG_WAITALL)
+                        rid, kind = struct.unpack("<ii", data[:8])
+                        body = data[8:-2].decode()
+                        if kind == 3:
+                            rid = rid if body == self.password else -1
+                            out = struct.pack("<ii", rid, 2) + b"\x00\x00"
+                        else:
+                            self.commands.append(body)
+                            out = struct.pack("<ii", rid, 0) + b"ok\x00\x00"
+                        conn.sendall(struct.pack("<i", len(out)) + out)
+                except (struct.error, OSError):
+                    pass
+
+
+class _SSHServer(paramiko.ServerInterface):
+    def check_auth_password(self, username, password):
+        ok = (username, password) == ("mc", "s3cret")
+        return paramiko.AUTH_SUCCESSFUL if ok else paramiko.AUTH_FAILED
+
+    def get_allowed_auths(self, username):
+        return "password"
+
+    def check_channel_request(self, kind, chanid):
+        if kind == "session":
+            return paramiko.OPEN_SUCCEEDED
+        return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+
+
+class _Handle(paramiko.SFTPHandle):
+    def stat(self):
+        return paramiko.SFTPAttributes.from_stat(os.fstat(self.readfile.fileno()))
+
+
+class _ReadOnlySFTP(paramiko.SFTPServerInterface):
+    """Serves a local directory read-only, like a panel's SFTP view of the server."""
+
+    def __init__(self, server, *args, root, **kwargs):
+        super().__init__(server, *args, **kwargs)
+        self.root = root
+
+    def _real(self, path):
+        return os.path.join(self.root, self.canonicalize(path).lstrip("/"))
+
+    def list_folder(self, path):
+        real = self._real(path)
+        try:
+            out = []
+            for name in os.listdir(real):
+                attr = paramiko.SFTPAttributes.from_stat(os.lstat(os.path.join(real, name)))
+                attr.filename = name
+                out.append(attr)
+            return out
+        except OSError as e:
+            return paramiko.SFTPServer.convert_errno(e.errno)
+
+    def stat(self, path):
+        try:
+            return paramiko.SFTPAttributes.from_stat(os.stat(self._real(path)))
+        except OSError as e:
+            return paramiko.SFTPServer.convert_errno(e.errno)
+
+    lstat = stat
+
+    def open(self, path, flags, attr):
+        try:
+            f = open(self._real(path), "rb")
+        except OSError as e:
+            return paramiko.SFTPServer.convert_errno(e.errno)
+        handle = _Handle(flags)
+        handle.readfile = f
+        return handle
+
+
+class FakeSFTP(threading.Thread):
+    def __init__(self, root: Path, host_key: paramiko.PKey):
+        super().__init__(daemon=True)
+        self.root, self.host_key = str(root), host_key
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.transports: list[paramiko.Transport] = []
+
+    def run(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            t = paramiko.Transport(conn)
+            t.add_server_key(self.host_key)
+            t.set_subsystem_handler("sftp", paramiko.SFTPServer, _ReadOnlySFTP, root=self.root)
+            self.transports.append(t)
+            try:
+                t.start_server(server=_SSHServer())
+            except (paramiko.SSHException, EOFError, OSError):
+                pass
+
+    def stop(self):
+        self.sock.close()
+        for t in self.transports:
+            t.close()
+
+
+HOST_KEY = paramiko.RSAKey.generate(2048)
+
+
+@pytest.fixture
+def server(tmp_path):
+    root = tmp_path / "remote"
+    (root / "world" / "region").mkdir(parents=True)
+    (root / "logs").mkdir()
+    (root / "dir with space").mkdir()
+    (root / "empty").mkdir()
+    (root / "server.properties").write_text("motd=hi\n")
+    (root / "world" / "region" / "r.0.0.mca").write_bytes(os.urandom(200_000))
+    (root / "world" / "level.dat").write_bytes(b"level")
+    (root / "logs" / "latest.log").write_text("noise")
+    (root / "dir with space" / "ünïcode.txt").write_text("x")
+
+    sftpd = FakeSFTP(root, HOST_KEY)
+    sftpd.start()
+    rcon = FakeRcon("rconpw")
+    rcon.start()
+
+    local = tmp_path / "local"
+    local.mkdir()
+    known = paramiko.HostKeys()
+    known.add(f"[127.0.0.1]:{sftpd.port}", HOST_KEY.get_name(), HOST_KEY)
+    known.save(str(local / "known_hosts"))
+    env = local / ".env"
+    env.write_text(
+        f"MCBACK_SFTP_HOST=sftp://127.0.0.1:{sftpd.port}\nMCBACK_SFTP_USER=mc\n"
+        f"MCBACK_SFTP_PASSWORD='s3cret'\nMCBACK_EXCLUDE=logs,*.log\n"
+        f"MCBACK_RCON_HOST=127.0.0.1\nMCBACK_RCON_PORT={rcon.port}\nMCBACK_RCON_PASSWORD=rconpw\n"
+    )
+    env.chmod(0o600)
+    yield root, env, rcon
+    sftpd.stop()
+    rcon.sock.close()
+
+
+def archive_members(path: Path) -> dict[str, bytes]:
+    with tarfile.open(path) as tar:
+        return {
+            m.name: (tar.extractfile(m).read() if m.isfile() else None) for m in tar.getmembers()
+        }
+
+
+def test_backup_end_to_end(server, caplog):
+    root, env, rcon = server
+    caplog.set_level(logging.INFO)
+    backups = env.parent / "backups"
+
+    assert mcback.main(["--env", str(env), "backup"]) == 0
+    (first,) = backups.glob("mcback-*.tar.gz")
+    files = archive_members(first)
+    assert files["server/world/region/r.0.0.mca"] == (root / "world/region/r.0.0.mca").read_bytes()
+    assert files["server/dir with space/ünïcode.txt"] == b"x"
+    assert "server/empty" in files
+    assert not any("logs" in n or n.endswith(".log") for n in files)
+    assert rcon.commands == ["save-off", "save-all flush", "save-on"]
+    assert "4 downloaded" in caplog.text
+
+    # Change one file, delete one, add one: only the changed/new ones are downloaded.
+    caplog.clear()
+    time.sleep(1.1)  # new second -> new archive name, and new mtime on the server
+    (root / "server.properties").write_text("motd=changed\n")
+    (root / "world" / "level.dat").unlink()
+    (root / "world" / "new.dat").write_bytes(b"new")
+    assert mcback.main(["--env", str(env), "backup"]) == 0
+    assert "2 downloaded" in caplog.text and "1 deleted" in caplog.text
+    second = max(backups.glob("mcback-*.tar.gz"))
+    files = archive_members(second)
+    assert files["server/server.properties"] == b"motd=changed\n"
+    assert "server/world/level.dat" not in files
+    assert files["server/world/new.dat"] == b"new"
+    # Two backups in the same hour: retention keeps only the newer one.
+    if first.name[:-13] == second.name[:-13]:  # same YYYYmmddTHH
+        assert list(backups.glob("mcback-*.tar.gz")) == [second]
+    assert mcback.main(["--env", str(env), "list"]) == 0
+
+
+def test_unknown_host_key_refused_then_trusted(server, monkeypatch, caplog):
+    _, env, _ = server
+    known = env.parent / "known_hosts"
+    known.unlink()
+    monkeypatch.setattr(paramiko.SSHClient, "load_system_host_keys", lambda self: None)
+
+    # Unattended run: refuses and points at `check`.
+    assert mcback.main(["--env", str(env), "backup"]) == 1
+    assert "unknown SFTP host key" in caplog.text and "check" in caplog.text
+    assert not (env.parent / "backups" / ".mirror" / "server.properties").exists()
+
+    # Interactive check: shows the fingerprint, user says no, nothing saved.
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    assert mcback.main(["--env", str(env), "check"]) == 1
+    assert not known.exists()
+
+    # User says yes: key saved, and unattended backups now work.
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    assert mcback.main(["--env", str(env), "check"]) == 0
+    assert mcback.fingerprint(HOST_KEY) in caplog.text
+    assert known.exists()
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    assert mcback.main(["--env", str(env), "backup"]) == 0
+
+
+def test_changed_host_key_and_bad_password(server, caplog):
+    _, env, _ = server
+    known = env.parent / "known_hosts"
+    port = int(env.read_text().split("127.0.0.1:")[1].split()[0])
+    other = paramiko.RSAKey.generate(2048)
+    hk = paramiko.HostKeys()
+    hk.add(f"[127.0.0.1]:{port}", other.get_name(), other)
+    hk.save(str(known))
+    assert mcback.main(["--env", str(env), "backup"]) == 1
+    assert "CHANGED" in caplog.text
+
+    known.unlink()
+    good = paramiko.HostKeys()
+    good.add(f"[127.0.0.1]:{port}", HOST_KEY.get_name(), HOST_KEY)
+    good.save(str(known))
+    env.write_text(env.read_text().replace("'s3cret'", "'wrong'"))
+    caplog.clear()
+    assert mcback.main(["--env", str(env), "backup"]) == 1
+    assert "login failed" in caplog.text
+
+
+def test_host_parsing(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("MCBACK_SFTP_HOST=sftp://node1.example.net:2222/\nMCBACK_SFTP_USER=u\nMCBACK_SFTP_PASSWORD=p\n")
+    env.chmod(0o600)
+    cfg = mcback.load_config(env)
+    assert (cfg.sftp_host, cfg.sftp_port) == ("node1.example.net", 2222)
+    env.write_text("MCBACK_SFTP_HOST=node1.example.net\nMCBACK_SFTP_USER=u\nMCBACK_SFTP_PASSWORD=p\n")
+    cfg = mcback.load_config(env)
+    assert (cfg.sftp_host, cfg.sftp_port, cfg.known_hosts) == ("node1.example.net", 2022, tmp_path / "known_hosts")
+
+
+def test_missing_secrets_and_bad_rcon(tmp_path, server, caplog):
+    env = tmp_path / "bad.env"
+    env.write_text("MCBACK_SFTP_HOST=x\n")
+    env.chmod(0o644)
+    assert mcback.main(["--env", str(env), "list"]) == 2
+    assert "MCBACK_SFTP_PASSWORD" in caplog.text and "chmod 600" in caplog.text
+
+    # Wrong RCON password: backup still runs, without pausing saves.
+    _, good_env, _ = server
+    good_env.write_text(good_env.read_text().replace("RCON_PASSWORD=rconpw", "RCON_PASSWORD=nope"))
+    caplog.clear()
+    assert mcback.main(["--env", str(good_env), "backup"]) == 0
+    assert "RCON unavailable" in caplog.text

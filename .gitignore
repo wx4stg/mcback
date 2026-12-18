@@ -1,0 +1,21 @@
+# secrets and machine-local settings
+.env
+.env.*
+!.env.example
+# trusted SFTP host keys: local trust decisions, and they name your server
+known_hosts
+
+# backup data (archives, mirror, log, lock)
+backups/
+*.mcback-part
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
